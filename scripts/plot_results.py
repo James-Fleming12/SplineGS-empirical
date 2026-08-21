@@ -7,8 +7,22 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
-METHOD_LABELS = {"spline": "SplineGS", "hexplane": "4DGS", "mlp": "DeformableGS"}
-COLORS = {"spline": "#d62728", "hexplane": "#1f77b4", "mlp": "#2ca02c"}
+METHOD_LABELS = {
+    "spline": "SplineGS",
+    "hexplane": "4DGS",
+    "mlp": "DeformableGS",
+    "scgs": "SC-GS",
+    "adgs": "AD-GS",
+    "origs": "OriGS",
+}
+COLORS = {
+    "spline": "#d62728",
+    "hexplane": "#1f77b4",
+    "mlp": "#2ca02c",
+    "scgs": "#9467bd",
+    "adgs": "#ff7f0e",
+    "origs": "#8c564b",
+}
 SCENE_ORDER = ["orbit", "bounce", "staccato", "flip", "wobble", "combo"]
 SCENE_LABELS = {
     "orbit": "Orbit\n(smooth)",
@@ -36,7 +50,7 @@ def load_traj(results_dir):
 
 
 def bar_axis(ax, values_by_method, title, ylabel):
-    methods = [m for m in ("spline", "hexplane", "mlp") if m in values_by_method]
+    methods = [m for m in ("spline", "hexplane", "mlp", "scgs", "adgs", "origs") if m in values_by_method]
     x = range(len(SCENE_ORDER))
     width = 0.8 / max(len(methods), 1)
     for j, m in enumerate(methods):

@@ -12,7 +12,8 @@ def main():
 
     def add_common(sp):
         sp.add_argument("--scene", default="bounce", choices=["orbit", "bounce", "staccato", "flip", "wobble", "combo"])
-        sp.add_argument("--method", default="spline", choices=["spline", "hexplane", "mlp"])
+        sp.add_argument("--method", default="spline",
+                        choices=["spline", "hexplane", "mlp", "scgs", "adgs", "origs"])
         sp.add_argument("--seed", type=int, default=0)
         sp.add_argument("--device", default=None)
         sp.add_argument("--out-dir", default="results")

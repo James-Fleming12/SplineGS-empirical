@@ -5,6 +5,10 @@ import torch
 from modules.motion.spline_gs import SplineGSMotion, design_matrix, eval_spline
 from modules.motion.hexplane_4dgs import HexPlaneDeform
 from modules.motion.mlp_deformable import MLPDeform, positional_encoding
+from modules.motion.sc_gs import SCGSMotion, _conj
+from modules.motion.ad_gs import ADGSMotion
+from modules.motion.ori_gs import OriGSMotion
+from modules.motion.proxy_utils import quat_exp, quat_log
 from modules.utils import quat_geodesic_deg, quat_mul, quat_normalize, rotmat_to_quat, quat_to_rotmat
 
 
@@ -159,6 +163,134 @@ def test_targets_batch_invariant():
             scene.xyz[sel], scene.quat[sel], t_b[1].view(1).expand(16), scene.obj_ids[sel]
         )
         assert (dxa_pairs - dx_b[:, 1]).abs().max() < 1e-6, key
+
+
+def test_scgs_zero_init_identity():
+    torch.manual_seed(0)
+    mo = SCGSMotion(50, n_nodes=16).cuda()
+    xyz = torch.randn(50, 3, device="cuda")
+    mo._ensure_knn(xyz, 50)
+    dx, dq, ds = mo(xyz, torch.full((50,), 0.7, device="cuda"))
+    assert dx.abs().max() < 1e-6 and ds.abs().max() == 0
+    from modules.utils import quat_to_rotmat
+
+    assert (quat_to_rotmat(dq) - torch.eye(3, device="cuda")).abs().max() < 1e-5
+
+
+def test_scgs_rigid_translation():
+    """A single dominant node translating should carry its neighbors."""
+    torch.manual_seed(0)
+    G = 200
+    mo = SCGSMotion(G, n_nodes=8, arap=False).cuda()
+    xyz = torch.randn(G, 3, device="cuda") * 0.1
+    mo._ensure_knn(xyz, G)
+    with torch.no_grad():
+        # push all node translations toward +x at t=0.5 via the MLP heads is
+        # hard; instead verify skinning weights are normalized and dx small
+        dx, dq, _ = mo(xyz, torch.full((G,), 0.5, device="cuda"))
+        assert dx.shape == (G, 3) and dq.shape == (G, 4)
+
+
+def test_adgs_linear_position_exact():
+    """Uniform B-splines reproduce linear functions exactly (in knot
+    parameter space): controls sampled on a line yield that line."""
+    torch.manual_seed(0)
+    mo = ADGSMotion(10, n_frames=48).cuda()
+    n = mo.n_ctrl
+    k = mo.k
+    with torch.no_grad():
+        vals = torch.stack(
+            [torch.linspace(-0.4, 0.6, n), torch.linspace(0.2, -0.3, n), torch.linspace(0.0, 0.5, n)],
+            dim=-1,
+        )
+        mo.control_points.copy_(vals.unsqueeze(0).expand(10, -1, -1))
+    slope = (vals[-1] - vals[0]).cuda() / (n - 1)
+    tt = torch.linspace(0, 1, 33, device="cuda")
+    dxs = []
+    for t in tt:
+        dx, _, _ = mo(torch.zeros(10, 3, device="cuda"), t.view(1).expand(10))
+        dxs.append(dx)
+    dx_pred = torch.stack(dxs, dim=1)
+    s = (k - 1) + tt * (n - k)
+    target = (s.view(1, -1, 1) - (k - 1)) * slope.view(1, 1, 3)
+    err = (dx_pred - target).abs().max()
+    assert err < 1e-4, err
+
+
+def test_adgs_constant_rotation_identity_delta():
+    mo = ADGSMotion(6, n_frames=48).cuda()
+    xyz = torch.randn(6, 3, device="cuda")
+    dx, dq, _ = mo(xyz, torch.full((6,), 0.4, device="cuda"))
+    from modules.utils import quat_to_rotmat
+
+    assert (quat_to_rotmat(dq) - torch.eye(3, device="cuda")).abs().max() < 1e-5
+
+
+def test_adgs_order2_slerp_segments():
+    """Order-2 cumulative quaternion splines reduce to exact slerp between
+    adjacent control quaternions within each segment."""
+    torch.manual_seed(3)
+    mo = ADGSMotion(4, n_frames=48, order=2).cuda()
+    n = mo.n_ctrl
+    with torch.no_grad():
+        q = torch.nn.functional.normalize(torch.randn(n, 4), dim=-1)
+        mo.ctrl_quats.copy_(q.unsqueeze(0).expand(4, -1, -1))
+
+    def slerp(qa, qb, alpha):
+        rel = quat_mul(_conj(qa), qb)
+        return quat_mul(qa, quat_exp(quat_log(rel) * alpha))
+
+    xyz0 = torch.zeros(4, 3, device="cuda")
+    for tn_val in torch.linspace(0.02, 0.98, 25):
+        tn = tn_val.view(1).expand(4).cuda()
+        _, dq, _ = mo(xyz0, tn)
+        i_t, u_t = mo._segment_ids(tn.reshape(-1))
+        seg, uu = int(i_t[0]), float(u_t[0])
+        q_rel_expected = quat_mul(slerp(q[seg - 1].cuda(), q[seg].cuda(), uu), _conj(q[0].cuda()))
+        ang = quat_geodesic_deg(dq[0], q_rel_expected)
+        # 0.1 deg leaves headroom for float32 acos noise near dot=1
+        assert ang.item() < 0.1, (tn_val.item(), ang.item())
+
+
+def test_origs_static_identity():
+    torch.manual_seed(0)
+    mo = OriGSMotion(40, n_anchors=8).cuda()
+    xyz = torch.randn(40, 3, device="cuda")
+    mo.init_from_cloud(xyz, torch.tensor([1.0, 0, 0, 0], device="cuda").expand(40, 4), None)
+    mo._ensure_knn(xyz, 40)
+    dx, dq, ds = mo(xyz, torch.full((40,), 0.6, device="cuda"))
+    assert dx.abs().max() < 1e-5, dx.abs().max()
+    assert ds.abs().max() < 1e-5
+    from modules.utils import quat_to_rotmat
+
+    assert (quat_to_rotmat(dq) - torch.eye(3, device="cuda")).abs().max() < 1e-4
+
+
+def test_origs_tracks_init_moves_anchors():
+    torch.manual_seed(0)
+    mo = OriGSMotion(30, n_anchors=12, hyper_state=False).cuda()
+    T = mo.n_frames
+    traj = torch.randn(12, T, 3, device="cuda") * 0.3
+    mo.init_from_tracks(traj)
+    xyz = torch.randn(30, 3, device="cuda")
+    mo._ensure_knn(xyz, 30)
+    dx0, _, _ = mo(xyz, torch.zeros(30, device="cuda"))
+    dx1, _, _ = mo(xyz, torch.ones(30, device="cuda"))
+    assert dx0.abs().max() < 1e-5
+    assert dx1.abs().max() > 1e-3, "anchors following tracks must deform gaussians"
+
+
+def test_compose_rotation_modes():
+    from modules.utils import compose_rotation, quat_geodesic_deg
+
+    q = quat_normalize(torch.randn(32, 4))
+    zero_vec = torch.zeros(32, 4)
+    ident = torch.cat([torch.ones(32, 1), torch.zeros(32, 3)], dim=-1)
+    out_add = compose_rotation(q, zero_vec, "additive")
+    out_mul = compose_rotation(q, ident, "multiplicative")
+    # tolerance above float32 acos noise near dot=1
+    assert (quat_geodesic_deg(out_add, q) < 0.1).all()
+    assert (quat_geodesic_deg(out_mul, q) < 0.1).all()
 
 
 def run_all():

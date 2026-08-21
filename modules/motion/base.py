@@ -3,20 +3,24 @@ import torch.nn as nn
 
 
 class MotionModule(nn.Module):
-    """Common interface for the three deformation parameterizations.
+    """Common interface for deformation parameterizations.
 
-    Every module predicts residual deltas (dx, dq, dlog_s) for a canonical
-    set of Gaussians at continuous time t in [0, 1]. The composed state is
+    Modules predict residual deltas (dx, dlog_s) plus a rotation update dq
+    for a canonical set of Gaussians at continuous time t in [0, 1].
+    Rotation composition is controlled by ``rot_composition``:
 
-        x' = x + dx,   q' = normalize(q + dq),   log_s' = log_s + dlog_s
+    - "additive": q' = normalize(q + dq)  (4DGS Eq. 8 / DeformableGS Eq. 4 /
+      SplineGS Suppl. Eq. 21 convention)
+    - "multiplicative": q' = normalize(dq (*) q)  (SC-GS Eq. 7 LBS,
+      AD-GS cumulative quaternion splines, OriGS dual-quaternion blending)
 
-    which matches the additive-update convention shared by 4DGS (Eq. 8),
-    DeformableGS (Eq. 4) and SplineGS (Sec. 4.2). Per-Gaussian module state
-    is kept aligned with the canonical Gaussian cloud; the cloud notifies
-    the module on densification via add_gaussians / prune_gaussians.
+    Per-Gaussian module state is kept aligned with the canonical Gaussian
+    cloud; the cloud notifies the module on densification via
+    add_gaussians / prune_gaussians.
     """
 
     has_per_gaussian_state: bool = False
+    rot_composition: str = "additive"
 
     def forward(self, xyz, t, idx=None):
         """xyz: (M, 3) canonical means; t: (M,) broadcast times in [0, 1];

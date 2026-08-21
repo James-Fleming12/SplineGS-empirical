@@ -1,7 +1,7 @@
 import torch
 
 from modules.losses import ssim
-from modules.utils import quat_geodesic_deg, quat_normalize
+from modules.utils import compose_rotation, quat_geodesic_deg, quat_normalize
 
 
 def psnr(img_pred, img_gt, eps=1e-8):
@@ -40,6 +40,7 @@ def trajectory_errors(module, scene, xyz, quat, obj=None, n_times=97, device="cp
     geodesic mean/max (deg), and velocity RMSE via central finite
     differences (captures snappy-motion handling better than position)."""
     module.eval()
+    mode = getattr(module, "rot_composition", "additive")
     t_grid = torch.linspace(0, 1, n_times, device=device)
     dx_gt, q_gt, _ = scene.gt_targets(xyz, quat, t_grid, obj=obj)
 
@@ -49,7 +50,7 @@ def trajectory_errors(module, scene, xyz, quat, obj=None, n_times=97, device="cp
         dxs.append(dx)
         dqs.append(dq)
     dx_pred = torch.stack(dxs, dim=1)
-    q_abs = quat.unsqueeze(1) + torch.stack(dqs, dim=1)
+    q_abs = compose_rotation(quat.unsqueeze(1), torch.stack(dqs, dim=1), mode)
     q_pred = quat_normalize(q_abs)
 
     pos_err = (dx_pred - dx_gt).norm(dim=-1)

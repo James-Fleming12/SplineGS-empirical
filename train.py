@@ -7,7 +7,7 @@ import torch
 
 from modules.gaussian_cloud import GaussianCloud
 from modules.losses import photometric_loss
-from modules.utils import quat_normalize, set_seed
+from modules.utils import compose_rotation, quat_normalize, set_seed
 
 
 def _exp_lr_lambda(total_steps):
@@ -65,6 +65,14 @@ def train_trajectory(scene_key, method, steps=20000, batch=8192, device="cpu",
             mo.init_from_tracks(tt, dx_tr)
         else:
             mo.init_from_cloud(xyz, quat, None)
+    elif spline_init == "tracks" and hasattr(mo, "init_from_tracks"):
+        tt = torch.linspace(0, 1, mo.n_frames, device=device)
+        sel = torch.randperm(xyz.shape[0], device=device)[: mo.n_anchors]
+        dx_tr, _, _ = scene.gt_targets(xyz[sel], quat[sel], tt, obj=obj_moving[sel])
+        mo.init_from_tracks(xyz[sel].unsqueeze(1) + dx_tr)
+    elif hasattr(mo, "init_from_cloud"):
+        mo.init_from_cloud(xyz, quat, None)
+    mo.post_step(xyz=xyz, step=0)
 
     opt = torch.optim.Adam(mo.param_groups(), eps=1e-15)
     sched = torch.optim.lr_scheduler.LambdaLR(opt, _exp_lr_lambda(steps))
@@ -78,7 +86,7 @@ def train_trajectory(scene_key, method, steps=20000, batch=8192, device="cpu",
         t = torch.rand(batch, device=device)
         dx, dq, ds = mo(xyz[idx], t, idx=idx)
         dx_gt, q_gt = scene.gt_targets_pairs(xyz[idx], quat[idx], t, obj_moving[idx])
-        q_pred = quat_normalize(quat[idx] + dq)
+        q_pred = compose_rotation(quat[idx], dq, getattr(mo, "rot_composition", "additive"))
 
         loss_pos = ((dx - dx_gt) ** 2).mean()
         loss_rot = quat_chordal(q_pred, q_gt).mean()
@@ -229,7 +237,7 @@ def train_photometric(scene_key, method, iters=20000, warmup=3000, device="cuda"
         if joint:
             dx, dq, dls = mo(xyz, t.view(1).expand(xyz.shape[0]))
             xyz = xyz + dx
-            quats = quat_normalize(quats + dq)
+            quats = compose_rotation(quats, dq, getattr(mo, "rot_composition", "additive"))
             scales = torch.exp(torch.clamp(torch.log(scales) + dls, max=5.0))
 
         img = render(scene.viewmats[ci:ci + 1], scene.Ks[ci:ci + 1], W, H,
@@ -310,7 +318,7 @@ def _eval_photometric(scene, cloud, mo, gt_images, holdout_cams, device, n_times
             dx, dq, dls = mo(xyz, t.view(1).expand(xyz.shape[0]))
             img = render(
                 scene.viewmats[ci : ci + 1], scene.Ks[ci : ci + 1], W, H,
-                xyz + dx, quat_normalize(quats + dq),
+                xyz + dx, compose_rotation(quats, dq, getattr(mo, "rot_composition", "additive")),
                 torch.exp(torch.clamp(torch.log(scales) + dls, max=5.0)),
                 opacities, colors,
             )

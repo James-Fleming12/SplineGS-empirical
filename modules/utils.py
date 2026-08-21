@@ -124,6 +124,18 @@ def fibonacci_sphere(n, device="cpu"):
     return torch.stack([torch.cos(theta) * torch.sin(phi), torch.cos(phi), torch.sin(theta) * torch.sin(phi)], dim=-1)
 
 
+def compose_rotation(q, dq, mode="additive"):
+    """Apply a rotation update dq to canonical quaternions q (wxyz).
+
+    additive: normalize(q + dq) — coefficient addition (4DGS / DeformableGS
+    / SplineGS).  multiplicative: normalize(dq (*) q) — proper SE(3)
+    composition (SC-GS LBS / AD-GS quaternion splines / OriGS DQB).
+    """
+    if mode == "multiplicative":
+        return quat_normalize(quat_mul(dq, q))
+    return quat_normalize(q + dq)
+
+
 def set_seed(seed):
     import random
 

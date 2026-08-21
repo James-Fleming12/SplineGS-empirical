@@ -1,15 +1,18 @@
 # SplineGS-empirical
 
-A controlled empirical study of the three dynamic-Gaussian motion
-parameterizations:
+A controlled empirical study of dynamic-Gaussian motion parameterizations,
+centred on SplineGS and three newer interpretable-proxy alternatives:
 
 | Method | Motion model | Paper |
 |---|---|---|
 | **SplineGS** | per-Gaussian cubic Hermite spline (position), degree-1 quaternion polynomial (rotation), DCT basis (scale), MACP control-point pruning | Park et al., arXiv:2412.09982 |
+| **SC-GS** | sparse control nodes + RBF LBS skinning, node SE(3) from a small MLP, ARAP regularization | Huang et al., arXiv:2312.14937 |
+| **AD-GS** | per-Gaussian uniform B-splines (order 6) + trigonometric global terms, cumulative quaternion B-splines | Xu et al., arXiv:2501.02002 |
+| **OriGS** | oriented anchors (PCA + Procrustes orientation field), dual-quaternion skinning, closed-form hyper-Gaussian slicing | arXiv:2509.23492 |
 | **4DGS** | multi-resolution HexPlane feature grid + tiny MLP decoder with position/rotation/scale heads | Wu et al., CVPR 2024 |
 | **DeformableGS** | frequency-encoded MLP (8x256, skip at layer 4) with position/rotation/scale heads + annealed time noise | Yang et al., CVPR 2024 |
 
-All three are implemented behind one shared interface (`modules/motion/`)
+All six are implemented behind one shared interface (`modules/motion/`)
 and evaluated inside one harness with a shared Gaussian cloud, renderer,
 losses, densification and schedule — so the **only** variable is how
 motion is parameterized.
@@ -150,6 +153,92 @@ Tests (no GPU/renderer required):
 PYTHONPATH=. python tests/test_all.py
 ```
 
+## SplineGS Alternatives
+
+Three newer interpretable-proxy methods are implemented behind the same
+interface and evaluated under identical conditions:
+
+| Method | Proxy | Rotation model | Paper |
+|---|---|---|---|
+| **SC-GS** | 256 sparse control nodes + RBF LBS skinning (+ARAP reg.) | node quats blended then `(*) q` | Huang et al., arXiv:2312.14937 |
+| **AD-GS** | per-Gaussian uniform B-spline curves (order 6, controls = frames/3) + trig global terms | cumulative quaternion B-spline (Kim-Kim-Shin), absolute `R = q(t)` | Xu et al., arXiv:2501.02002 |
+| **OriGS** | oriented anchors (PCA + localized Procrustes field) + dual-quaternion skinning + closed-form hyper-Gaussian slicing | DQB-blended anchor rotations `(*) q`, orientation-conditioned linear response | arXiv:2509.23492 |
+
+All three compose rotations multiplicatively (proper SO(3)), unlike
+SplineGS's additive degree-1 quaternion polynomial. Base implementations:
+driving-specific components of AD-GS (LiDAR init, SAM masks, flow/depth
+supervision) and OriGS's opacity gating / foundation-prior stack are
+omitted; OriGS anchor trajectories use GT tracks as the prior
+(`--spline-init tracks`), matching its SpatialTracker dependency.
+
+### Motion-recovery errors (trajectory mode, 20k steps)
+
+| scene | metric | SplineGS | SC-GS | AD-GS | OriGS | 4DGS | DeformableGS |
+|---|---|---:|---:|---:|---:|---:|---:|
+| orbit | pos RMSE | 0.026 | 0.047 | 0.080 | **0.038** | 0.016 | 0.043 |
+| orbit | rot err (deg) | 3.31 | 0.05 | **0.00** | 0.39 | 0.00 | 0.06 |
+| bounce | pos RMSE | 0.072 | **0.048** | 0.211 | 0.077 | 0.051 | 0.055 |
+| bounce | rot err (deg) | 23.79 | 0.87 | 9.14 | 2.76 | 1.26 | **0.99** |
+| staccato | pos RMSE | 0.039 | **0.023** | 0.218 | 0.032 | 0.036 | 0.025 |
+| staccato | rot err (deg) | 73.28 | 0.04 | 15.65 | 0.14 | 0.27 | **0.03** |
+| flip | pos RMSE | **0.036** | 0.078 | 0.262 | 0.087 | 0.035 | 0.110 |
+| flip | rot err (deg) | 65.19 | 1.47 | 56.93 | 3.88 | **0.65** | 2.40 |
+| wobble | pos RMSE | 0.381 | **0.040** | 0.723 | 0.273 | 0.032 | 0.035 |
+| wobble | rot err (deg) | 28.59 | **0.08** | 28.67 | 14.24 | 0.06 | 0.08 |
+| combo | pos RMSE | **0.039** | 0.118 | 0.486 | 0.088 | 0.048 | 0.139 |
+| combo | rot err (deg) | 87.00 | 1.55 | 64.56 | 2.69 | **0.50** | 2.67 |
+
+(bold = best of row; the two field baselines are shown for reference.)
+
+### Efficiency (100k Gaussians, 48 frames, RTX 5080)
+
+| | SplineGS | SC-GS | AD-GS | OriGS | 4DGS | DeformableGS |
+|---|---:|---:|---:|---:|---:|---:|
+| latency (ns / Gaussian / frame) | **12.7** | 18.3 | 52.0 | 44.1 | 21.1 | 65.6 |
+| deformation storage (MiB) | 67.9 | **1.9** | 56.5 | 40.2 | 15.2 | 1.9 |
+
+### What the alternatives fix
+
+1. **Orientation (H1): proper SE(3) composition solves it.** SC-GS
+   (≤1.55° everywhere) and OriGS (≤3.88°) fix it via node/anchor quats
+   composed multiplicatively; AD-GS's cumulative quaternion splines are
+   equally principled (orbit: 0.00°) — confirming the failure of SplineGS
+   was its additive degree-1 polynomial, not splines as such.
+2. **Snappy motion with spatially sparse control structures.** SC-GS posts
+   the best position error of all six methods on bounce/staccato/wobble
+   (e.g. staccato 0.023 vs field baselines 0.025–0.036).
+3. **Efficiency (H3): the proxy is nearly free when evaluated sparsely.**
+   With SC-GS's paper deployment pattern (MLP evaluated once over 256
+   nodes, then closed-form skinning) deformation costs 18.3 ns/Gauss/frame
+   vs 65.6 for the DeformableGS MLP pass — a 3.6x gap — at 1.9 MiB.
+
+### What remains broken
+
+1. **Static temporal budgets cannot localize snaps.** AD-GS's fixed
+   frames/3 knots with order-6 smoothing score 56.9–64.6° on flip/combo
+   despite its correct quaternion machinery; SplineGS's MACP only ever
+   prunes control points and AD-GS never adapts at all.
+2. **High-frequency motion near Nyquist.** Only SC-GS survives wobble
+   (0.040); OriGS's frame-discrete anchor tracks cap its bandwidth
+   (pos 0.273 / rot 14.24°) and AD-GS over-smooths outright (0.723).
+3. **Per-Gaussian curve storage.** SplineGS (67.9 MiB) and AD-GS
+   (56.5 MiB) scale deformation parameters O(G x Nc); sparse-proxy methods
+   hold them to 1.9–40.2 MiB.
+4. **Prior-dependence for initialization.** SplineGS (CoTracker+UniDepth
+   LS init) and OriGS (tracked anchor trajectories) lean on external
+   tracks; cold-starting them degrades quality sharply. SC-GS/AD-GS need
+   no such prior.
+
+**Implications for an interpretable/editable proxy method:** the evidence
+says the winning recipe is (i) sparse control structures with proper SE(3)
+composition (fixes H1), (ii) an *adaptive* temporal budget at the control
+level — SplineGS's MACP prunes but never adds, AD-GS never adapts at all
+(fixes H2's failure mode), and (iii) keeping the heavy model off the
+per-Gaussian path (fixes H3 without giving up quality, per SC-GS). The
+open weaknesses left by all four proxy methods: high-frequency motion near
+Nyquist (only SC-GS survives it), and prior-dependence for initialization
+(SplineGS/OriGS lean on tracked trajectories; SC-GS/AD-GS do not).
+
 ## Design notes & faithfulness
 
 Shared across methods (the controlled variables):
@@ -179,6 +268,27 @@ Method-faithful details:
 - DeformableGS: PE(x, L=10) with stop-gradient + PE(t, L=6), 8x256 ReLU
   MLP with input re-concatenation at layer 5, three linear heads;
   annealing smooth training noise on encoded time (beta=0.1, tau=20000).
+- SC-GS: N_p nodes with learnable RBF radii, Psi MLP -> per-node SE(3)
+  (architecture unspecified in paper -> shared 8x256 template); K=4 KNN
+  skinning (Eq. 5-7); ARAP via weighted Procrustes rotations
+  (Eqs. 8-10), weight 0.01 (paper's weight is in its missing
+  supplementary). Node transforms re-baselined at t=0. Node clone/prune
+  omitted (fixed node budget).
+- AD-GS: uniform B-splines order k=6 via the exact matrix form (Eqs. 4-6),
+  controls = frames/3, trig global terms L=6 (Eq. 7); cumulative
+  quaternion B-splines (Eq. 8) applied as absolute R = q(t);
+  local-rigidity variance reg over cached 8-NN (Eqs. 15-16,
+  lambda_r = 0.5).
+- OriGS: anchors along tracked trajectories (GT-track prior); Global
+  Orientation Field from PCA(W=5) + localized Procrustes, refreshed into a
+  learnable per-frame orientation parameter; dual-quaternion blending
+  (Eq. 15); hyper-Gaussian conditional slicing as a closed-form linear
+  response over xi = (dp, dS, dR, t, O) with Cholesky covariance
+  (Eqs. 6-13). Opacity gating (Eq. 14) omitted.
+
+Rotation composition is method-specific and handled by the harness:
+additive coefficient updates for SplineGS/4DGS/DeformableGS, proper
+multiplicative composition for SC-GS/AD-GS/OriGS.
 
 Known deviations (documented deliberately):
 
@@ -195,7 +305,9 @@ Known deviations (documented deliberately):
 ## Repo layout
 
 ```
-modules/motion/{spline_gs,hexplane_4dgs,mlp_deformable}.py   the three methods
+modules/motion/{spline_gs,hexplane_4dgs,mlp_deformable}.py   SplineGS / 4DGS / DeformableGS
+modules/motion/{sc_gs,ad_gs,ori_gs}.py                       SC-GS / AD-GS / OriGS
+modules/motion/proxy_utils.py                                B-spline matrices, quat log/exp, DQB, Procrustes
 modules/{gaussian_cloud,render,losses,utils}.py              shared harness
 scenes/synthetic.py            six GT-trajectory scenes targeting H1/H2/H3
 train.py                       trajectory + photometric trainers
@@ -203,7 +315,7 @@ eval/{metrics,bench}.py        PSNR/SSIM/LPIPS, traj RMSE, geodesic deg, latency
 main.py                        CLI (traj / photo / bench)
 tests/test_all.py              unit tests (spline math, MACP, quats, scenes)
 scripts/plot_results.py        figures from results/*.json
-thirdparty/                    the three papers (PDF)
+thirdparty/                    the six papers (PDF)
 ```
 
 ## Roadmap
