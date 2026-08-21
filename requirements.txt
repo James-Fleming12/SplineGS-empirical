@@ -1,0 +1,8 @@
+torch>=2.3
+gsplat>=1.4
+numpy
+tqdm
+imageio
+matplotlib
+lpips        # optional, used for LPIPS if present
+scipy        # optional, only used by scripts/plot_results.py smoothing
