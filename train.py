@@ -65,11 +65,16 @@ def train_trajectory(scene_key, method, steps=20000, batch=8192, device="cpu",
             mo.init_from_tracks(tt, dx_tr)
         else:
             mo.init_from_cloud(xyz, quat, None)
-    elif spline_init == "tracks" and hasattr(mo, "init_from_tracks"):
+    elif method == "origs" and spline_init == "tracks":
         tt = torch.linspace(0, 1, mo.n_frames, device=device)
         sel = torch.randperm(xyz.shape[0], device=device)[: mo.n_anchors]
         dx_tr, _, _ = scene.gt_targets(xyz[sel], quat[sel], tt, obj=obj_moving[sel])
         mo.init_from_tracks(xyz[sel].unsqueeze(1) + dx_tr)
+    elif method == "webspline" and spline_init == "tracks":
+        mo.init_from_cloud(xyz, quat, None)
+        tt = torch.linspace(0, 1, mo.n_frames, device=device)
+        dx_tr, _, _ = scene.gt_targets(xyz, quat, tt, obj=obj_moving)
+        mo.init_from_tracks(tt, dx_tr)
     elif hasattr(mo, "init_from_cloud"):
         mo.init_from_cloud(xyz, quat, None)
     mo.post_step(xyz=xyz, step=0)
@@ -92,6 +97,8 @@ def train_trajectory(scene_key, method, steps=20000, batch=8192, device="cpu",
         loss_rot = quat_chordal(q_pred, q_gt).mean()
         loss_scl = (ds ** 2).mean()
         loss = 100 * loss_pos + 20 * loss_rot + 10 * loss_scl
+        for v in mo.aux_losses().values():
+            loss = loss + v
 
         opt.zero_grad(set_to_none=True)
         loss.backward()

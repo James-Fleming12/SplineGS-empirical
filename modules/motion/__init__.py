@@ -5,6 +5,7 @@ from .mlp_deformable import MLPDeform
 from .sc_gs import SCGSMotion
 from .ad_gs import ADGSMotion
 from .ori_gs import OriGSMotion
+from .webspline import WebSplineMotion
 
 ALIASES = {
     "splinegs": "spline",
@@ -21,6 +22,9 @@ ALIASES = {
     "ad-gs": "adgs",
     "adgs": "adgs",
     "origs": "origs",
+    "webspline": "webspline",
+    "web-spline": "webspline",
+    "sis": "webspline",
 }
 
 DEFAULTS = {
@@ -31,6 +35,8 @@ DEFAULTS = {
     "scgs": dict(n_nodes=256, knn_k=4, arap=True, arap_weight=0.01, lr=1.6e-4),
     "adgs": dict(order=6, trig_levels=6, rigidity=True, rigidity_weight=0.5, lr=1.6e-3),
     "origs": dict(n_anchors=256, pca_window=5, hyper_state=True, lr=1.6e-3),
+    "webspline": dict(n_control_points=48, spgf_iters=2000, node_neighbors=16,
+                      sp_neighbors=8, alpha=0.1, beta=0.1, lr=1.6e-3),
 }
 
 
@@ -50,4 +56,6 @@ def build_motion(method, n_gaussians, overrides=None):
         return ADGSMotion(n_gaussians=n_gaussians, **kwargs)
     if key == "origs":
         return OriGSMotion(n_gaussians=n_gaussians, **kwargs)
+    if key == "webspline":
+        return WebSplineMotion(n_gaussians=n_gaussians, **kwargs)
     raise KeyError(key)

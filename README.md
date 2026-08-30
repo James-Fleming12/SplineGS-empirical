@@ -6,6 +6,7 @@ centred on SplineGS and three newer interpretable-proxy alternatives:
 | Method | Motion model | Paper |
 |---|---|---|
 | **SplineGS** | per-Gaussian cubic Hermite spline (position), degree-1 quaternion polynomial (rotation), DCT basis (scale), MACP control-point pruning | Park et al., arXiv:2412.09982 |
+| **WebSpline** | SplineGS successor: SIS Hermite splines LS-initialized from a Structural Proxy Graph, trained under spatial+structural spline rigidity; position only | Park et al., arXiv:2606.02096 |
 | **SC-GS** | sparse control nodes + RBF LBS skinning, node SE(3) from a small MLP, ARAP regularization | Huang et al., arXiv:2312.14937 |
 | **AD-GS** | per-Gaussian uniform B-splines (order 6) + trigonometric global terms, cumulative quaternion B-splines | Xu et al., arXiv:2501.02002 |
 | **OriGS** | oriented anchors (PCA + Procrustes orientation field), dual-quaternion skinning, closed-form hyper-Gaussian slicing | arXiv:2509.23492 |
@@ -239,6 +240,153 @@ open weaknesses left by all four proxy methods: high-frequency motion near
 Nyquist (only SC-GS survives it), and prior-dependence for initialization
 (SplineGS/OriGS lean on tracked trajectories; SC-GS/AD-GS do not).
 
+## WebSpline (SplineGS successor)
+
+Park et al. (same KAIST group, arXiv:2606.02096) replace SplineGS's
+free-for-all control points with a **Structural Proxy Graph (SPG)**:
+M proxy nodes (one per initial dynamic Gaussian) with learnable frame
+trajectories, refined in a first stage (SPGF, 2K iters) under
+orientation-similarity-weighted temporal rigidity (OTR, Eqs. 7-9) plus
+velocity/acceleration smoothness (Eqs. 18-21). The per-Gaussian
+**Structure-Informed Splines (SIS)** are then LS-initialized from the node
+trajectories (Eq. 3) and trained (SISO) under spatial (Ksp=8) and
+structural (SPG-connectivity) spline-temporal-rigidity losses
+(STR, Eqs. 11-14). The Hermite basis is identical to SplineGS (Eq. 4).
+Notably, **SIS models position only**: Gaussian rotation/scale are never
+parameterized over time; node orientations exist solely to weight the OTR
+loss (App. D.1). Inference is pure spline evaluation.
+
+### Motion-recovery errors (trajectory mode, 20k steps)
+
+| scene | metric | WebSpline | SplineGS | SC-GS | 4DGS | DeformableGS |
+|---|---|---:|---:|---:|---:|---:|
+| orbit | pos RMSE | **0.017** | 0.026 | 0.062 | 0.016 | 0.043 |
+| orbit | rot err (deg) | 90.00 | 3.31 | 0.19 | **0.00** | 0.06 |
+| bounce | pos RMSE | 0.072 | 0.072 | **0.050** | 0.051 | 0.055 |
+| bounce | rot err (deg) | 24.07 | 23.79 | 0.96 | 1.17 | **0.99** |
+| staccato | pos RMSE | 0.036 | 0.039 | **0.023** | 0.039 | 0.025 |
+| staccato | rot err (deg) | 62.35 | 73.28 | **0.04** | 0.26 | 0.03 |
+| flip | pos RMSE | 0.042 | **0.036** | 0.106 | 0.035 | 0.110 |
+| flip | rot err (deg) | 64.90 | 65.19 | 2.08 | **0.49** | 2.40 |
+| wobble | pos RMSE | 0.381 | 0.381 | **0.038** | 0.034 | 0.035 |
+| wobble | rot err (deg) | 28.51 | 28.59 | **0.10** | 0.07 | 0.08 |
+| combo | pos RMSE | 0.044 | **0.039** | 0.119 | 0.050 | 0.139 |
+| combo | rot err (deg) | 89.07 | 87.00 | 1.83 | **1.03** | 2.67 |
+
+### Efficiency (100k Gaussians, 48 frames, RTX 5080)
+
+| | WebSpline | SplineGS | SC-GS | 4DGS | DeformableGS |
+|---|---:|---:|---:|---:|---:|
+| latency (ns / Gaussian / frame) | 13.8 | **12.6** | 18.5 | 20.9 | 69.7 |
+| inference storage (MiB) | ~58 (SIS) | 67.9 | **1.9** | 15.2 | 1.9 |
+| training storage (MiB, +SPG) | 109.9 | 67.9 | **1.9** | 15.2 | 1.9 |
+| traj-mode wall clock (20k steps) | 327 s | 50 s | 26 s | 40 s | 47 s |
+
+### Same three issues, checked
+
+1. **Orientation (H1): unmodeled, and this exposes SplineGS's own floor.**
+   WebSpline emits identity rotations, so its rotation error *is* the
+   GT-rotation magnitude (orbit 90°, bounce 24.1°, flip 64.9°). Compare
+   SplineGS: 3.31° (orbit — its polynomial can represent constant-rate
+   yaw), but 23.79 vs 24.07 floor (bounce), 65.19 vs 64.90 (flip), 28.59
+   vs 28.51 (wobble), and *worse* than no model on staccato (73.28 vs
+   62.35). The degree-1 quaternion polynomial contributes essentially
+   nothing outside trivial constant rotation — quantifying H1 precisely.
+2. **Snappy/high-frequency motion (H2): unchanged from SplineGS.**
+   Identical Hermite machinery, no adaptive budget (MACP is dropped, knots
+   fixed at Nf): wobble pos 0.381 = SplineGS's 0.381; snaps are smoothed
+   the same way. The structural rigidity helps mild cases (orbit/staccato
+   position slightly better than SplineGS) but cannot add temporal
+   bandwidth.
+3. **Efficiency (H3): inference is SplineGS-class, training is not.** 13.8
+   ns/Gaussian/frame (pure spline, no SPG at inference) and ~58 MiB SIS
+   storage — but training costs ~6.5x SplineGS's wall-clock (OTR/STR over
+   the full node graph) and the training-time SPG doubles deformation
+   storage (109.9 MiB). No MACP-style pruning, so the knot budget stays
+   fixed.
+
+**Takeaway for the proxy design:** WebSpline confirms that structural
+coupling (SPG + rigidity) improves spline conditioning (best orbit/staccato
+position errors) but adds nothing to the two hard problems — rotation is
+still absent (and SplineGS's attempt at it was near-no-ops), and the fixed
+uniform knot budget still fails near-Nyquist motion. The successor keeps
+SplineGS's weaknesses while adding training cost; SC-GS remains the only
+proxy that clears all three bars.
+
+## Main takeaways across all seven methods
+
+### SOTA per axis
+
+| Axis | SOTA | Best value | Closest competitor |
+|---|---|---|---|
+| Position, smooth scenes (orbit) | 4DGS | 0.016 RMSE | WebSpline 0.017, SplineGS 0.026 |
+| Position, snappy scenes (bounce/staccato) | SC-GS | 0.023–0.050 | DeformableGS 0.025–0.055 |
+| Position, near-Nyquist (wobble) | 4DGS / DeformableGS | 0.034–0.035 | SC-GS 0.038 (only proxy to survive) |
+| Rotation, hard scenes (flip/combo) | 4DGS / DeformableGS | 0.5–1.0 deg | SC-GS 1.8–2.1 (best proxy) |
+| Rotation, easy scenes | AD-GS / 4DGS | 0.00 deg | SC-GS 0.19, SplineGS 3.31 |
+| Deformation latency | SplineGS | 12.6 ns/G/F | WebSpline 13.8, SC-GS 18.5 |
+| Deformation storage | SC-GS / DeformableGS | 1.9 MiB | 4DGS 15.2, SplineGS 67.9 |
+| Training wall-clock (traj mode) | DeformableGS / SplineGS | ~45–50 s | 4DGS ~77 s, WebSpline ~262 s |
+| Track-independence | SC-GS / AD-GS / 4DGS / DeformableGS | none needed | SplineGS/WebSpline/OriGS need tracks |
+| Editability / interpretability | SC-GS | sparse control graph + ARAP (editing demonstrated in paper) | OriGS anchors, SplineGS/WebSpline control points |
+
+### Where the SOTA still has room
+
+1. **Rotation: no closed-form proxy reaches field-tier accuracy.** The best
+   proxy (SC-GS) is 2–4x the field error on hard scenes and its rotation is
+   MLP-driven — every closed-form rotation model in this study is either
+   absent (WebSpline), a fixed low-order polynomial (SplineGS), or
+   under-budgeted in time (AD-GS). A closed-form SE(3) proxy (oriented
+   anchors + DQB, as in OriGS) that reaches ~1 deg on flip/combo does not
+   exist yet.
+2. **High-frequency motion degrades everything.** Even the field SOTA
+   doubles its error from orbit to wobble (0.016 -> 0.034), and no method
+   has an adaptive temporal budget: MACP only prunes control points,
+   WebSpline dropped MACP entirely, AD-GS fixes knots at frames/3, OriGS
+   anchors are frame-discrete. Non-uniform or growth-capable knot
+   placement is an open problem.
+3. **Efficiency is a two-horned dilemma.** The fastest methods (SplineGS,
+   WebSpline) pay O(G x Nc) deformation storage (68–110 MiB); the smallest
+   (DeformableGS, 4DGS) pay a per-Gaussian neural or grid pass (21–70 ns).
+   SC-GS is the only method under 20 ns with 1.9 MiB, but it keeps a small
+   MLP and, in our base implementation, a fixed node budget.
+4. **Structural priors are training-expensive.** WebSpline's OTR/STR over
+   the full node graph costs ~5x SplineGS's wall-clock (~262 s vs ~50 s)
+   and doubles training storage (110 MiB); SC-GS with ARAP is likewise
+   ~6x its own base. Cheaper rigidity formulations are needed.
+5. **The quality leaders among proxies depend on external tracks.**
+   SplineGS, WebSpline and OriGS all need tracked trajectories for their
+   initialization to reach published quality; cold-starting degrades them
+   sharply. A track-free interpretable proxy at SC-GS-level quality is
+   unclaimed.
+6. **Scale/opacity dynamics are unmodeled by the proxies.** 4DGS and
+   DeformableGS deform scale; SC-GS, AD-GS and WebSpline are position-only
+   (or +rotation); OriGS's opacity gating (Eq. 14) is the only opacity
+   model and is omitted in our base. Time-varying shape/appearance in
+   closed-form proxies is open.
+
+### The open slot for a new method
+
+Putting the evidence together, the recipe that would clear every bar —
+and that no current method satisfies simultaneously — is:
+
+1. sparse SE(3) control structures with proper multiplicative composition
+   (SC-GS/OriGS skinning: fixes rotation),
+2. an *adaptive* temporal budget (grow/prune knots or nodes: fixes the
+   near-Nyquist failure, addressing MACP's prune-only and AD-GS's fixed
+   knots),
+3. closed-form evaluation with no per-Gaussian neural pass (spline-class
+   latency, 13–19 ns),
+4. storage independent of Gaussian count (control-graph parameters, 2 MiB
+   class, not O(G x Nc)),
+5. training within a few minutes (avoid full-graph OTR/ARAP costs),
+6. track-free initialization (cold-start robust).
+
+SC-GS satisfies (1, 3, 4, 6) today; the remaining gaps are an adaptive
+node/knot budget, cheaper structural regularization, and pushing its
+rotation from MLP-blended toward closed-form SE(3) — exactly the boundary
+between current SOTA and the method this study was built to inform.
+
 ## Design notes & faithfulness
 
 Shared across methods (the controlled variables):
@@ -285,10 +433,19 @@ Method-faithful details:
   (Eq. 15); hyper-Gaussian conditional slicing as a closed-form linear
   response over xi = (dp, dS, dR, t, O) with Cholesky covariance
   (Eqs. 6-13). Opacity gating (Eq. 14) omitted.
+- WebSpline: SPG with one node per initial dynamic Gaussian (M fixed;
+  densified Gaussians inherit node assignments), node trajectories from GT
+  tracks; OTR with Procrustes-derived node orientations (detached,
+  App. D.1) + position/orientation vel/acc smoothness during SPGF (2K
+  iters, all lambdas = 1); SIS control points (Nc = Nf default; paper uses
+  Nf/4 on iPhone / Nf on NVIDIA) LS-fit to node trajectories (Eq. 3) and
+  trained with STR (Ksp=8, alpha = beta = 0.1, tau = 1). Full-window OTR
+  (paper decays the temporal window) and no depth loss in traj mode.
 
 Rotation composition is method-specific and handled by the harness:
 additive coefficient updates for SplineGS/4DGS/DeformableGS, proper
-multiplicative composition for SC-GS/AD-GS/OriGS.
+multiplicative composition for SC-GS/AD-GS/OriGS (WebSpline emits
+identity rotations, faithful to the paper's position-only SIS).
 
 Known deviations (documented deliberately):
 
@@ -306,7 +463,7 @@ Known deviations (documented deliberately):
 
 ```
 modules/motion/{spline_gs,hexplane_4dgs,mlp_deformable}.py   SplineGS / 4DGS / DeformableGS
-modules/motion/{sc_gs,ad_gs,ori_gs}.py                       SC-GS / AD-GS / OriGS
+modules/motion/{sc_gs,ad_gs,ori_gs,webspline}.py             SC-GS / AD-GS / OriGS / WebSpline
 modules/motion/proxy_utils.py                                B-spline matrices, quat log/exp, DQB, Procrustes
 modules/{gaussian_cloud,render,losses,utils}.py              shared harness
 scenes/synthetic.py            six GT-trajectory scenes targeting H1/H2/H3
@@ -315,7 +472,7 @@ eval/{metrics,bench}.py        PSNR/SSIM/LPIPS, traj RMSE, geodesic deg, latency
 main.py                        CLI (traj / photo / bench)
 tests/test_all.py              unit tests (spline math, MACP, quats, scenes)
 scripts/plot_results.py        figures from results/*.json
-thirdparty/                    the six papers (PDF)
+thirdparty/                    the seven papers (PDF)
 ```
 
 ## Roadmap

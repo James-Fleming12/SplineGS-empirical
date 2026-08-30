@@ -14,6 +14,7 @@ METHOD_LABELS = {
     "scgs": "SC-GS",
     "adgs": "AD-GS",
     "origs": "OriGS",
+    "webspline": "WebSpline",
 }
 COLORS = {
     "spline": "#d62728",
@@ -22,6 +23,7 @@ COLORS = {
     "scgs": "#9467bd",
     "adgs": "#ff7f0e",
     "origs": "#8c564b",
+    "webspline": "#17becf",
 }
 SCENE_ORDER = ["orbit", "bounce", "staccato", "flip", "wobble", "combo"]
 SCENE_LABELS = {
@@ -50,7 +52,7 @@ def load_traj(results_dir):
 
 
 def bar_axis(ax, values_by_method, title, ylabel):
-    methods = [m for m in ("spline", "hexplane", "mlp", "scgs", "adgs", "origs") if m in values_by_method]
+    methods = [m for m in ("spline", "webspline", "scgs", "adgs", "origs", "hexplane", "mlp") if m in values_by_method]
     x = range(len(SCENE_ORDER))
     width = 0.8 / max(len(methods), 1)
     for j, m in enumerate(methods):
@@ -88,7 +90,7 @@ def main(results_dir="results"):
     if os.path.exists(bench_path):
         bench = json.load(open(bench_path))
         fig2, axes2 = plt.subplots(1, 2, figsize=(10, 4))
-        methods = [m for m in ("spline", "hexplane", "mlp") if m in bench]
+        methods = [m for m in ("spline", "webspline", "scgs", "origs", "adgs", "hexplane", "mlp") if m in bench]
         vals = [bench[m]["ns_per_gaussian_frame"] for m in methods]
         axes2[0].bar([METHOD_LABELS[m] for m in methods], vals, color=[COLORS[m] for m in methods])
         axes2[0].set_ylabel("deformation latency (ns / Gaussian / frame)")

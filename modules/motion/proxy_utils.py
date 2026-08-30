@@ -107,6 +107,7 @@ def chunked_knn(points_a, points_b, k, chunk=8192):
     """Indices of the k nearest points_b for each points_a (chunked cdist)."""
     dev = points_a.device
     n = points_a.shape[0]
+    k = min(k, points_b.shape[0])
     idx = torch.empty(n, k, dtype=torch.long, device=dev)
     for s in range(0, n, chunk):
         e = min(s + chunk, n)

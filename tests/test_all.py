@@ -8,6 +8,7 @@ from modules.motion.mlp_deformable import MLPDeform, positional_encoding
 from modules.motion.sc_gs import SCGSMotion, _conj
 from modules.motion.ad_gs import ADGSMotion
 from modules.motion.ori_gs import OriGSMotion
+from modules.motion.webspline import WebSplineMotion
 from modules.motion.proxy_utils import quat_exp, quat_log
 from modules.utils import quat_geodesic_deg, quat_mul, quat_normalize, rotmat_to_quat, quat_to_rotmat
 
@@ -291,6 +292,64 @@ def test_compose_rotation_modes():
     # tolerance above float32 acos noise near dot=1
     assert (quat_geodesic_deg(out_add, q) < 0.1).all()
     assert (quat_geodesic_deg(out_mul, q) < 0.1).all()
+
+
+def test_webspline_zero_init_identity_and_no_rotation():
+    torch.manual_seed(0)
+    mo = WebSplineMotion(20, n_frames=48, n_control_points=16).cuda()
+    xyz = torch.randn(20, 3, device="cuda")
+    dx, dq, ds = mo(xyz, torch.full((20,), 0.6, device="cuda"))
+    assert dx.abs().max() == 0 and ds.abs().max() == 0
+    from modules.utils import quat_to_rotmat
+
+    assert (quat_to_rotmat(dq) - torch.eye(3, device="cuda")).abs().max() < 1e-5
+
+
+def test_webspline_tracks_init_fits_trajectory():
+    """Eq. 3 LS init: spline reproduces node trajectories at knot times."""
+    torch.manual_seed(1)
+    G = 10
+    mo = WebSplineMotion(G, n_frames=24, n_control_points=12).cuda()
+    tt = torch.linspace(0, 1, mo.n_frames, device="cuda")
+    v = torch.randn(G, 3, device="cuda") * 0.4
+    deltas = tt.view(1, -1, 1) * v.view(G, 1, 3)  # linear: spline-reproducible
+    mo.init_from_cloud(torch.randn(G, 3, device="cuda"), None, None)
+    mo.init_from_tracks(tt, deltas)
+    dxs = []
+    for t in tt:
+        dx, _, _ = mo(torch.zeros(G, 3, device="cuda"), t.view(1).expand(G))
+        dxs.append(dx)
+    dx_pred = torch.stack(dxs, dim=1)
+    err = (dx_pred - deltas).abs().max()
+    assert err < 1e-3, err
+
+
+def test_webspline_phase_switch_and_aux():
+    mo = WebSplineMotion(24, n_frames=24, n_control_points=8).cuda()
+    xyz = torch.randn(24, 3, device="cuda")
+    mo.init_from_cloud(xyz, None, None)
+    mo._ensure_topology()
+    mo.set_step(100, 20000)
+    spgf = mo.aux_losses()
+    assert "otr" in spgf and "vel" in spgf and "acc" in spgf
+    mo.set_step(5000, 20000)
+    siso = mo.aux_losses()
+    assert "str" in siso and "otr" not in siso
+
+
+def test_webspline_str_finite_with_densified_assignments():
+    mo = WebSplineMotion(16, n_frames=24, n_control_points=8).cuda()
+    xyz = torch.randn(16, 3, device="cuda")
+    mo.init_from_cloud(xyz, None, None)
+    with torch.no_grad():
+        ramp = torch.linspace(-0.3, 0.3, 8, device="cuda")
+        mo.control_points.add_(ramp.view(1, 8, 1) * torch.tensor([1.0, 0.5, 0.2], device="cuda"))
+    mo._ensure_topology()
+    mo.add_gaussians(torch.randn(4, 3, device="cuda"), None, None)
+    mo.prune_gaussians(torch.ones(20, dtype=torch.bool, device="cuda"))
+    mo.set_step(5000, 20000)
+    loss = mo.aux_losses()["str"]
+    assert torch.isfinite(loss) and loss > 0
 
 
 def run_all():
